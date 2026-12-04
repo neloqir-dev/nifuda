@@ -38,6 +38,9 @@
         "SystemConfiguration"
       ],
       "minimumSystemVersion": "15.0"
+    },
+    "macOS": {
+      "signingIdentity": "-"
     }
   }
 }
