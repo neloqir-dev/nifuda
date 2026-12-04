@@ -1,0 +1,8 @@
+target/
+src-tauri/gen/schemas/
+.DS_Store
+dist/
+node_modules/
+src-tauri/gen/apple/Externals/
+src-tauri/gen/apple/build/
+src-tauri/gen/apple/project.yml.keep

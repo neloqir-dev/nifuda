@@ -1,0 +1,139 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Nifuda</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<header class="top">
+  <div class="brand">
+    <svg viewBox="0 0 40 40" width="34" height="34" aria-hidden="true">
+      <path d="M4 9h22l10 11-10 11H4z" fill="#d6b582" stroke="#1e2a3a" stroke-width="2" stroke-linejoin="round"/>
+      <circle cx="27.500" cy="20" r="2.600" fill="#ede4d3" stroke="#1e2a3a" stroke-width="2"/>
+      <path d="M9 16h11M9 20h11M9 24h7" stroke="#1e2a3a" stroke-width="2" stroke-linecap="round"/>
+    </svg>
+    <span class="brand-name">Nifuda</span>
+  </div>
+  <button type="button" id="me" class="me" title="この端末の名前を変える">
+    <span class="me-label">この端末</span>
+    <span id="meName" class="me-name">…</span>
+    <span class="me-edit">名前を変える</span>
+  </button>
+</header>
+
+<div id="fatal" class="fatal" hidden></div>
+
+<main>
+  <section class="col send" aria-labelledby="h-send">
+    <h1 id="h-send" class="col-title">送る</h1>
+
+    <h2 class="step"><span class="step-no">1</span>送るものを選ぶ</h2>
+    <div id="drop" class="drop">
+      <svg class="drop-art" viewBox="0 0 120 84" aria-hidden="true">
+        <path d="M14 34l46-16 46 16v34l-46 14-46-14z" fill="#d6b582" stroke="#1e2a3a" stroke-width="2.500" stroke-linejoin="round"/>
+        <path d="M14 34l46 14 46-14M60 48v34" fill="none" stroke="#1e2a3a" stroke-width="2.500" stroke-linejoin="round"/>
+        <path d="M14 34L4 22l46-14 10 10M106 34l10-12-46-14-10 10" fill="#e6cfa6" stroke="#1e2a3a" stroke-width="2.500" stroke-linejoin="round"/>
+        <path d="M36 27.500l46 14.500v12" fill="none" stroke="#c2412d" stroke-width="5"/>
+      </svg>
+      <p class="drop-lead">ファイルやフォルダを、この窓に落とす</p>
+      <div class="drop-buttons">
+        <button type="button" id="pickFiles" class="btn btn-ink">ファイルを選ぶ</button>
+        <button type="button" id="pickFolders" class="btn btn-line">フォルダを選ぶ</button>
+      </div>
+    </div>
+
+    <div id="cargo" class="cargo" hidden>
+      <div class="cargo-head">
+        <p id="cargoSum" class="cargo-sum"></p>
+        <button type="button" id="cargoAdd" class="link">追加する</button>
+        <button type="button" id="cargoClear" class="link">すべて外す</button>
+      </div>
+      <ul id="items" class="items"></ul>
+    </div>
+
+    <h2 class="step"><span class="step-no">2</span>送り先を選ぶ</h2>
+
+    <h3 class="sub">近くの端末 <span class="sub-note">同じWi‑Fi・同じLAN</span></h3>
+    <ul id="nearby" class="tags"></ul>
+    <p id="nearbyEmpty" class="empty">
+      <span class="radar" aria-hidden="true"></span>
+      探しています。相手の端末でも Nifuda を開くと、ここに荷札が出ます。
+    </p>
+
+    <h3 class="sub">離れた相手 <span class="sub-note">インターネット越し</span></h3>
+    <form id="codeForm" class="codeform">
+      <label for="codeIn" class="sr">相手の共有コード</label>
+      <textarea id="codeIn" rows="2" spellcheck="false" autocomplete="off" autocapitalize="off"
+        placeholder="相手の共有コードをここに貼り付ける"></textarea>
+      <button type="submit" class="btn btn-red">このコードへ送る</button>
+    </form>
+    <p id="sendHint" class="hint" role="status"></p>
+  </section>
+
+  <section class="col recv" aria-labelledby="h-recv">
+    <h1 id="h-recv" class="col-title">受け取る</h1>
+
+    <div class="slip">
+      <div class="slip-in">
+        <p class="slip-label">この端末の共有コード</p>
+        <p id="myCode" class="slip-code">準備中…</p>
+        <div class="slip-row">
+          <button type="button" id="copyCode" class="btn btn-ink" disabled>コードをコピー</button>
+          <p class="slip-note">離れた相手に伝えると、相手からこの端末へ送れます。近くの端末どうしなら不要です。</p>
+        </div>
+      </div>
+    </div>
+
+    <p class="savedir">
+      <span class="savedir-label">保存先</span>
+      <span id="saveDir" class="savedir-path">…</span>
+      <button type="button" id="openDir" class="link">開く</button>
+      <button type="button" id="changeDir" class="link">変える</button>
+    </p>
+
+    <div class="log-head">
+      <h2 class="step plain">転送の記録</h2>
+      <button type="button" id="clearLog" class="link" hidden>終わったものを消す</button>
+    </div>
+    <ul id="log" class="log"></ul>
+    <p id="logEmpty" class="empty">
+      まだ何も送受信していません。届くと、受け取るかどうかをここで尋ねます。勝手には保存しません。
+    </p>
+  </section>
+</main>
+
+<footer class="foot" id="foot">
+  この窓を閉じるとアプリは完全に終了します。裏で動き続けることはありません。
+</footer>
+
+<dialog id="nameDlg" class="dlg">
+  <form method="dialog" id="nameForm">
+    <h2>この端末の名前</h2>
+    <p>相手の画面に、この名前で表示されます。</p>
+    <label for="nameIn" class="sr">端末の名前</label>
+    <input id="nameIn" type="text" maxlength="40" autocomplete="off">
+    <div class="dlg-buttons">
+      <button type="button" id="nameCancel" class="btn btn-line">やめる</button>
+      <button type="submit" class="btn btn-ink">この名前にする</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="closeDlg" class="dlg">
+  <h2>転送の途中です</h2>
+  <p>閉じると転送は中止され、裏でも続きません。相手にも中止が伝わります。</p>
+  <div class="dlg-buttons">
+    <button type="button" id="closeStay" class="btn btn-line">転送を続ける</button>
+    <button type="button" id="closeQuit" class="btn btn-red">中止して閉じる</button>
+  </div>
+</dialog>
+
+<div id="dropVeil" class="veil" hidden><p>ここに落として追加</p></div>
+<div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+<script type="module" src="app.js"></script>
+</body>
+</html>

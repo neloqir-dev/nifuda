@@ -1,0 +1,27 @@
+[package]
+name = "nifuda"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "同じネットワーク内でも、離れた場所でも、端末同士で直接ファイルを送るアプリ"
+
+[lib]
+name = "nifuda_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+nifuda-core = { path = "../crates/core" }
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+tauri-plugin-opener = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt", "sync"] }
+gethostname = "1"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+tauri-plugin-android-fs = "31.0.1"
