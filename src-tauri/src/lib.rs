@@ -352,6 +352,38 @@ async fn finish_on_device(_app: &AppHandle, event: Event) -> Event {
     event
 }
 
+/// 画面上端のメニュー。何もしないと英語の既定のものが出るので、日本語で組む。
+#[cfg(target_os = "macos")]
+fn japanese_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
+    use tauri::menu::{MenuBuilder, PredefinedMenuItem as Item, SubmenuBuilder};
+    let about = Item::about(app, Some("Nifuda について"), None)?;
+    let app_menu = SubmenuBuilder::new(app, "Nifuda")
+        .item(&about)
+        .separator()
+        .item(&Item::hide(app, Some("Nifuda を隠す"))?)
+        .item(&Item::hide_others(app, Some("ほかを隠す"))?)
+        .item(&Item::show_all(app, Some("すべてを表示"))?)
+        .separator()
+        .item(&Item::quit(app, Some("Nifuda を終了"))?)
+        .build()?;
+    let edit = SubmenuBuilder::new(app, "編集")
+        .item(&Item::undo(app, Some("取り消す"))?)
+        .item(&Item::redo(app, Some("やり直す"))?)
+        .separator()
+        .item(&Item::cut(app, Some("カット"))?)
+        .item(&Item::copy(app, Some("コピー"))?)
+        .item(&Item::paste(app, Some("ペースト"))?)
+        .item(&Item::select_all(app, Some("すべてを選択"))?)
+        .build()?;
+    let window = SubmenuBuilder::new(app, "ウインドウ")
+        .item(&Item::minimize(app, Some("しまう"))?)
+        .item(&Item::maximize(app, Some("拡大／縮小"))?)
+        .separator()
+        .item(&Item::close_window(app, Some("閉じる"))?)
+        .build()?;
+    MenuBuilder::new(app).items(&[&app_menu, &edit, &window]).build()
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     // 暗号の実装を最初に一つに決める。スマートフォンでは Tauri 自身が窓を作る時点で
@@ -366,6 +398,8 @@ pub fn run() {
     let builder = builder.plugin(tauri_plugin_android_fs::init());
     let app = builder
         .setup(|app| {
+            #[cfg(target_os = "macos")]
+            app.set_menu(japanese_menu(app.handle())?)?;
             let handle = app.handle().clone();
             let settings = load_settings(&handle);
             let data_dir = handle.path().app_data_dir()?;

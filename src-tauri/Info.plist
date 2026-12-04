@@ -2,6 +2,12 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+  <key>CFBundleDevelopmentRegion</key>
+  <string>ja</string>
+  <key>CFBundleLocalizations</key>
+  <array>
+    <string>ja</string>
+  </array>
   <key>NSLocalNetworkUsageDescription</key>
   <string>同じWi‑Fi・LANにいる端末を見つけて、直接ファイルを送受信するために使います。</string>
   <key>NSBonjourServices</key>

@@ -63,6 +63,7 @@ npx tauri android dev            # エミュレータや実機で動かす
 npx tauri android build --apk    # APK を作る
 ```
 
+- 配る APK には署名が要る。`src-tauri/gen/android/keystore.properties`（公開しない）に `storeFile` `password` `keyAlias` を書くと、リリース版に署名が付く。GitHub Actions では Secrets の `ANDROID_KEY_BASE64` `ANDROID_KEY_PASSWORD` `ANDROID_KEY_ALIAS` を使う。
 - 送るファイルは Android の選択画面から選ぶ。受け取ったものは「ダウンロード › Nifuda」に入る。
 - エミュレータは仮想のネットワークの中にいるので「近くの端末」には出ない。共有コードでは送受信できる。実機どうしなら同じ Wi‑Fi で見つかる。
 

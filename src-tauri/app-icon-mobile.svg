@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#2a3b54"/>
+      <stop offset="1" stop-color="#182230"/>
+    </linearGradient>
+    <clipPath id="clip"><rect x="0" y="0" width="1024" height="1024" rx="0"/></clipPath>
+  </defs>
+  <rect width="1024" height="1024" fill="url(#bg)"/>
+  <g clip-path="url(#clip)">
+  <g transform="rotate(-16 512 512)">
+    <!-- ひも：穴から左上へ -->
+    <path d="M318 512C230 470 150 400 96 300" fill="none" stroke="#f3ead9" stroke-width="16" stroke-linecap="round"/>
+    <path d="M318 512C210 500 120 450 40 372" fill="none" stroke="#f3ead9" stroke-width="16" stroke-linecap="round"/>
+    <!-- 荷札の影 -->
+    <path d="M214 536 338 372h478a28 28 0 0 1 28 28v272a28 28 0 0 1-28 28H338z" fill="#0d141d" opacity=".45"/>
+    <!-- 荷札 -->
+    <path d="M196 512 320 348h478a28 28 0 0 1 28 28v272a28 28 0 0 1-28 28H320z" fill="#dcb980" stroke="#dcb980" stroke-width="20" stroke-linejoin="round"/>
+    <!-- 穴と補強の輪 -->
+    <circle cx="326" cy="512" r="50" fill="#c2412d"/>
+    <circle cx="326" cy="512" r="26" fill="#1e2a3a"/>
+    <!-- 宛名の線 -->
+    <g stroke-linecap="round" stroke-width="34">
+      <path d="M452 442h286M452 520h286" stroke="#1e2a3a"/>
+      <path d="M452 598h170" stroke="#c2412d"/>
+    </g>
+  </g>
+  </g>
+</svg>
