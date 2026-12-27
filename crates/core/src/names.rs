@@ -4,7 +4,7 @@
 //! 書き込まれないよう、必ずここを通してから使う。
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs::File,
     io::{self, ErrorKind},
     path::{Path, PathBuf},
@@ -15,10 +15,17 @@ const WINDOWS_RESERVED: &[&str] = &[
     "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
 ];
 
+/// 文字の並ぶ向きを変える、目に見えない文字。
+/// `見積書[向きを逆に]fdp.exe` が「見積書exe.pdf」に見えるので、名前からは取りのぞく。
+fn is_direction_mark(c: char) -> bool {
+    matches!(c, '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+}
+
 /// パスの1要素を、どのOSでも安全なファイル名にする。
 fn clean_component(raw: &str) -> Option<String> {
     let mut s: String = raw
         .chars()
+        .filter(|c| !is_direction_mark(*c))
         .map(|c| match c {
             '<' | '>' | ':' | '"' | '|' | '?' | '*' | '/' | '\\' => '_',
             c if c.is_control() => '_',
@@ -38,7 +45,22 @@ fn clean_component(raw: &str) -> Option<String> {
         return Some(format!("_{s}"));
     }
     // 長すぎる名前は多くのファイルシステムで作れない（255バイトまで）
-    Some(truncate_bytes(&s, 200))
+    Some(shorten(&s, 200))
+}
+
+/// 長い名前を縮める。`.pdf` などの拡張子は残す（無くなると開けなくなる）。
+fn shorten(name: &str, max: usize) -> String {
+    if name.len() <= max {
+        return name.to_string();
+    }
+    let (stem, ext) = match name.rfind('.') {
+        Some(i) if i > 0 && name.len() - i <= 32 && !name[i..].contains(char::is_whitespace) => {
+            name.split_at(i)
+        }
+        _ => (name, ""),
+    };
+    let stem = truncate_bytes(stem, max - ext.len());
+    format!("{}{ext}", stem.trim_end_matches([' ', '.']))
 }
 
 fn truncate_bytes(s: &str, max: usize) -> String {
@@ -66,7 +88,7 @@ pub fn sanitize_relative(raw: &str) -> Vec<String> {
 }
 
 /// 名前に番号を付ける。1番目はそのまま、2番目からは `写真 (2).jpg`。
-fn numbered(name: &str, n: u32) -> String {
+pub fn numbered(name: &str, n: u32) -> String {
     if n < 2 {
         return name.to_string();
     }
@@ -94,6 +116,47 @@ pub fn part_path(final_path: &Path) -> PathBuf {
     final_path.with_file_name(name)
 }
 
+/// macOS で「外から来たファイル」の印を付ける。アプリなどを開く前に OS が確かめるようになる。
+/// 印を付けられない保存先もあるので、失敗しても受け取りは続ける。
+#[cfg(target_os = "macos")]
+fn mark_from_outside(path: &Path) {
+    use std::{
+        ffi::{c_char, c_int, c_void, CString},
+        os::unix::ffi::OsStrExt,
+    };
+    extern "C" {
+        fn setxattr(
+            path: *const c_char,
+            name: *const c_char,
+            value: *const c_void,
+            size: usize,
+            position: u32,
+            options: c_int,
+        ) -> c_int;
+    }
+    let Ok(path) = CString::new(path.as_os_str().as_bytes()) else {
+        return;
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let value = format!("0081;{now:08x};Nifuda;");
+    // SAFETY: 渡す場所はどれも、この呼び出しの間は生きている。長さは value のもの。
+    unsafe {
+        setxattr(
+            path.as_ptr(),
+            c"com.apple.quarantine".as_ptr(),
+            value.as_ptr().cast(),
+            value.len(),
+            0,
+            0,
+        );
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn mark_from_outside(_path: &Path) {}
+
 /// 書き込み中のファイル。`tmp` を持っている間、`dest` の名前はほかの受け取りに取られない。
 pub struct Claim {
     pub tmp: PathBuf,
@@ -111,6 +174,8 @@ pub struct Placer {
     dir: PathBuf,
     /// 相手が付けた一番上のフォルダ名 → 実際に作ったフォルダ
     folders: HashMap<String, PathBuf>,
+    /// その中に、もう作ったフォルダ
+    made: HashSet<PathBuf>,
     /// 名前ごとの、次に試す番号
     next: HashMap<PathBuf, u32>,
     /// 保存先の直下にできたもの
@@ -122,6 +187,7 @@ impl Placer {
         Placer {
             dir,
             folders: HashMap::new(),
+            made: HashSet::new(),
             next: HashMap::new(),
             items: Vec::new(),
         }
@@ -131,22 +197,41 @@ impl Placer {
     pub fn claim(&mut self, raw: &str) -> io::Result<(File, Claim)> {
         let mut parts = sanitize_relative(raw);
         let name = parts.pop().unwrap_or_else(|| "file".to_string());
-        let mut parent = self.dir.clone();
-        if !parts.is_empty() {
-            let top = parts.remove(0);
-            parent = match self.folders.get(&top) {
-                Some(made) => made.clone(),
-                None => {
-                    let made = self.make_folder(&top)?;
-                    self.folders.insert(top, made.clone());
-                    self.items.push(made.clone());
-                    made
-                }
-            };
-            parent.extend(&parts);
-            std::fs::create_dir_all(&parent)?;
+        let parent = self.folder(&parts)?;
+        let (file, claim) = self.claim_in(&parent, &name)?;
+        mark_from_outside(&claim.tmp);
+        Ok((file, claim))
+    }
+
+    /// 中身の無いフォルダを作る。
+    pub fn empty_folder(&mut self, raw: &str) -> io::Result<()> {
+        self.folder(&sanitize_relative(raw)).map(|_| ())
+    }
+
+    /// 保存先の中のフォルダを、無ければ作る。
+    fn folder(&mut self, parts: &[String]) -> io::Result<PathBuf> {
+        let Some((top, rest)) = parts.split_first() else {
+            return Ok(self.dir.clone());
+        };
+        let mut path = match self.folders.get(top) {
+            Some(made) => made.clone(),
+            None => {
+                let made = self.make_folder(top)?;
+                mark_from_outside(&made);
+                self.folders.insert(top.clone(), made.clone());
+                self.items.push(made.clone());
+                made
+            }
+        };
+        for part in rest {
+            path.push(part);
+            if !self.made.contains(&path) {
+                std::fs::create_dir_all(&path)?;
+                mark_from_outside(&path);
+                self.made.insert(path.clone());
+            }
         }
-        self.claim_in(&parent, &name)
+        Ok(path)
     }
 
     fn make_folder(&mut self, name: &str) -> io::Result<PathBuf> {
@@ -236,7 +321,7 @@ impl Placer {
 pub fn clean_device_name(raw: &str) -> String {
     let s: String = raw
         .chars()
-        .filter(|c| !c.is_control() && *c != '|')
+        .filter(|c| !c.is_control() && !is_direction_mark(*c) && *c != '|')
         .collect();
     let s = s.trim();
     if s.is_empty() {
@@ -266,6 +351,54 @@ mod tests {
     fn windows_names_are_made_safe() {
         assert_eq!(sanitize_relative("CON.txt"), ["_CON.txt"]);
         assert_eq!(sanitize_relative("a?b*.txt. "), ["a_b_.txt"]);
+    }
+
+    #[test]
+    fn long_names_keep_their_extension() {
+        let long = format!("{}.pdf", "あ".repeat(80));
+        let name = sanitize_relative(&long).remove(0);
+        assert!(name.ends_with("あ.pdf"), "{name}");
+        assert!(name.len() <= 200);
+        // 拡張子と言えない長さの「.」より後ろは、ふつうの文字として切る
+        let odd = format!("a.{}", "b".repeat(300));
+        assert_eq!(sanitize_relative(&odd)[0].len(), 200);
+        // 切った所に空白やピリオドが残らない
+        let gap = format!("{} {}.txt", "a".repeat(195), "b".repeat(50));
+        assert_eq!(sanitize_relative(&gap), [format!("{}.txt", "a".repeat(195))]);
+    }
+
+    #[test]
+    fn direction_marks_are_removed() {
+        assert_eq!(sanitize_relative("見積書\u{202E}fdp.exe"), ["見積書fdp.exe"]);
+        assert_eq!(clean_device_name("A\u{2066}さん"), "Aさん");
+    }
+
+    #[test]
+    fn empty_folders_are_made_next_to_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut placer = Placer::new(dir.path().to_path_buf());
+        placer.empty_folder("写真/空/中").unwrap();
+        put(&mut placer, "写真/a.txt", "a");
+        assert!(dir.path().join("写真/空/中").is_dir());
+        assert_eq!(read(dir.path(), "写真/a.txt"), "a");
+        assert_eq!(placer.into_result().1.len(), 1);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn received_files_are_marked_as_from_outside() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut placer = Placer::new(dir.path().to_path_buf());
+        put(&mut placer, "写真/旅行/a.txt", "a");
+        for path in ["写真", "写真/旅行", "写真/旅行/a.txt"] {
+            let out = std::process::Command::new("/usr/bin/xattr")
+                .args(["-p", "com.apple.quarantine"])
+                .arg(dir.path().join(path))
+                .output()
+                .unwrap();
+            let value = String::from_utf8_lossy(&out.stdout).into_owned();
+            assert!(value.starts_with("0081;") && value.contains(";Nifuda;"), "{path}: {value}");
+        }
     }
 
     fn put(placer: &mut Placer, raw: &str, body: &str) {

@@ -457,7 +457,8 @@ main {
 .bill.failed .stamp { color: var(--red); }
 /* スタンプの下に文字がもぐらないよう、右を空ける */
 .bill:has(.stamp) .bill-name,
-.bill:has(.stamp) .bill-meta { padding-right: 70px; }
+.bill:has(.stamp) .bill-meta,
+.bill:has(.stamp) .bill-state { padding-right: 70px; }
 @keyframes press { from { transform: rotate(-12deg) scale(1.9); opacity: 0; } }
 
 .foot {

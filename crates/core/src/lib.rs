@@ -87,6 +87,8 @@ pub enum FailReason {
     BadCode,
     /// 送るファイルが無い。
     NothingToSend,
+    /// 相手に、まだ答えていない申し込みがたまっている。
+    Busy,
     /// 相手のアプリと話が合わない（版の違いなど）。
     Protocol,
 }
@@ -146,6 +148,8 @@ pub enum Event {
         id: u64,
         reason: FailReason,
         detail: Option<String>,
+        /// 受信で、止まる前に保存し終えていたファイルの数。これらは保存先に残る。
+        kept: usize,
     },
 }
 
@@ -182,6 +186,8 @@ pub(crate) struct Inner {
     pub device_name: Mutex<String>,
     pub download_dir: Mutex<PathBuf>,
     pub transfers: Mutex<HashMap<u64, Ctl>>,
+    /// 相手ごとの、まだ答えていない申し込みの数。
+    pub pending: Mutex<HashMap<EndpointId, usize>>,
     nearby: Mutex<BTreeMap<String, Device>>,
     next_id: AtomicU64,
     pub shutdown: CancellationToken,
@@ -260,6 +266,7 @@ impl Engine {
             device_name: Mutex::new(name),
             download_dir: Mutex::new(config.download_dir),
             transfers: Mutex::new(HashMap::new()),
+            pending: Mutex::new(HashMap::new()),
             nearby: Mutex::new(BTreeMap::new()),
             next_id: AtomicU64::new(1),
             shutdown: CancellationToken::new(),
@@ -456,7 +463,7 @@ async fn watch_nearby(inner: Arc<Inner>, mdns: MdnsAddressLookup) {
                 let id = endpoint_info.endpoint_id.to_string();
                 let device = Device {
                     id: id.clone(),
-                    name: name.to_string(),
+                    name: clean_device_name(name),
                 };
                 let mut map = inner.nearby.lock().unwrap();
                 map.insert(id, device.clone()) != Some(device)

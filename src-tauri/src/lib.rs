@@ -324,6 +324,10 @@ fn quit(app: AppHandle) {
 /// Android では「ダウンロード」へ移し、移せなかったら失敗として知らせる。
 #[cfg(target_os = "android")]
 async fn finish_on_device(app: &AppHandle, event: Event) -> Event {
+    // 途中で止まった分は「ダウンロード」へ移さないので、残ったとは知らせない
+    if let Event::Failed { id, reason, detail, .. } = event {
+        return Event::Failed { id, reason, detail, kept: 0 };
+    }
     let Event::Done { id, items, .. } = &event else { return event };
     if items.is_empty() {
         return event;
@@ -342,6 +346,7 @@ async fn finish_on_device(app: &AppHandle, event: Event) -> Event {
             id,
             reason: FailReason::Io,
             detail: Some(detail),
+            kept: 0,
         },
     }
 }

@@ -384,3 +384,101 @@ async fn nearby_names_differing_only_in_case_are_both_kept() {
     a.engine.shutdown().await;
     b.engine.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nearby_unanswered_requests_are_limited() {
+    let mut a = node("A").await;
+    let mut b = node("B").await;
+    let src = tempfile::tempdir().unwrap();
+    let file = write(src.path().join("a.txt"), "a");
+    let peer = find_peer(&mut a, &b).await;
+
+    for _ in 0..8 {
+        a.engine.send(Target::Nearby(peer.clone()), vec![file.clone()]);
+    }
+    let mut asked = Vec::new();
+    for _ in 0..5 {
+        asked.push(
+            until(&mut b, |e| match e {
+                Event::Incoming { id, .. } => Some(*id),
+                _ => None,
+            })
+            .await,
+        );
+    }
+    for _ in 0..3 {
+        let reason = until(&mut a, |e| match e {
+            Event::Failed { reason, .. } => Some(*reason),
+            _ => None,
+        })
+        .await;
+        assert_eq!(reason, FailReason::Busy);
+    }
+    assert_eq!(b.engine.active_transfers(), 5);
+
+    // 1件に答えると、次の申し込みがまた届く
+    b.engine.respond(asked[0], false);
+    until(&mut a, |e| match e {
+        Event::Failed { reason: FailReason::Declined, .. } => Some(()),
+        _ => None,
+    })
+    .await;
+    let again = a.engine.send(Target::Nearby(peer), vec![file]);
+    let id = accept_next(&mut b).await;
+    finished(&mut a, again).await;
+    finished(&mut b, id).await;
+
+    a.engine.shutdown().await;
+    b.engine.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nearby_stopping_midway_reports_what_was_kept() {
+    let mut a = node("A").await;
+    let mut b = node("B").await;
+    let src = tempfile::tempdir().unwrap();
+    let small = write(src.path().join("1.txt"), "one");
+    let huge = src.path().join("2.bin");
+    std::fs::File::create(&huge).unwrap().set_len(8 * 1024 * 1024 * 1024).unwrap();
+    let peer = find_peer(&mut a, &b).await;
+
+    a.engine.send(Target::Nearby(peer), vec![small, huge]);
+    let id = accept_next(&mut b).await;
+    until(&mut b, |e| match e {
+        Event::Progress { done, .. } if *done > 3 => Some(()),
+        _ => None,
+    })
+    .await;
+    b.engine.cancel(id);
+    let kept = until(&mut b, |e| match e {
+        Event::Failed { id: f, kept, .. } if *f == id => Some(*kept),
+        _ => None,
+    })
+    .await;
+    let left = std::fs::read_dir(&b.downloads).unwrap().count();
+    assert_eq!((kept, left), (1, 1));
+
+    a.engine.shutdown().await;
+    b.engine.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nearby_folders_keep_their_shape() {
+    let mut a = node("A").await;
+    let mut b = node("B").await;
+    let src = tempfile::tempdir().unwrap();
+    write(src.path().join("1/写真/a.txt"), "a");
+    write(src.path().join("2/写真/b.txt"), "b");
+    std::fs::create_dir_all(src.path().join("1/写真/空")).unwrap();
+    let peer = find_peer(&mut a, &b).await;
+
+    let folders = vec![src.path().join("1/写真"), src.path().join("2/写真")];
+    a.engine.send(Target::Nearby(peer), folders);
+    let id = accept_next(&mut b).await;
+    assert_eq!(finished(&mut b, id).await, 2);
+    assert_eq!(contents(&b.downloads, ["写真/a.txt", "写真 (2)/b.txt"]), ["a", "b"]);
+    assert!(b.downloads.join("写真/空").is_dir());
+
+    a.engine.shutdown().await;
+    b.engine.shutdown().await;
+}

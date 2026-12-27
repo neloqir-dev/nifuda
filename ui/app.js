@@ -148,8 +148,12 @@ const REASONS = {
   io: 'ファイルの読み書きに失敗しました。',
   badCode: '共有コードが正しくありません。写し間違いがないか確かめてください。',
   nothingToSend: '送れるファイルがありませんでした。',
+  busy: '相手に、まだ答えていない申し込みがたまっています。少し待ってから送ってください。',
   protocol: '相手のアプリと版が合いません。両方を最新にしてください。',
 };
+
+/** 終わった伝票を残す数。超えた分は古い順に消す。 */
+const MAX_OVER = 100;
 
 /** id → 伝票の状態 */
 const bills = new Map();
@@ -213,6 +217,9 @@ function finish(bill, failed, stampText) {
   bill.root.classList.toggle('failed', failed);
   bill.root.append(h('div', { class: 'stamp', 'aria-hidden': 'true' }, stampText));
   $('clearLog').hidden = false;
+  // 申し込みと取り消しをくり返されても、記録が増え続けないようにする
+  const over = [...bills.values()].filter((b) => b.over);
+  for (const old of over.slice(0, -MAX_OVER)) { old.root.remove(); bills.delete(old.id); }
 }
 
 const handlers = {
@@ -296,7 +303,7 @@ const handlers = {
       : '');
   },
 
-  failed({ id, reason, detail }) {
+  failed({ id, reason, detail, kept }) {
     const bill = bills.get(id);
     if (!bill) return;
     if (bill.incoming) document.title = 'Nifuda';
@@ -310,9 +317,13 @@ const handlers = {
     bill.els.nums.hidden = true;
     bill.els.route.hidden = true;
     const text = REASONS[reason] || '失敗しました。';
-    setState(bill, detail && (reason === 'io' || reason === 'nothingToSend' || reason === 'badCode') ? `${text}（${detail}）` : text);
+    const why = detail && (reason === 'io' || reason === 'nothingToSend' || reason === 'badCode') ? `（${detail}）` : '';
+    const left = kept ? `先に届いた${kept}件は、保存先に残っています。` : '';
+    setState(bill, text + why + left);
     finish(bill, true, reason === 'declined' ? '辞退' : '中止');
-    bill.els.actions.replaceChildren();
+    bill.els.actions.replaceChildren(kept && !mobile
+      ? h('button', { class: 'btn btn-line btn-sm', type: 'button', onclick: () => invoke('reveal', { path: null }) }, '保存先を開く')
+      : '');
     if (!bill.incoming && reason === 'badCode') hint(text);
   },
 };

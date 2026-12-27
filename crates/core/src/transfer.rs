@@ -9,6 +9,7 @@
 //! 5. 受ける側 → 送る側: すべて保存できたという合図（1バイト）
 
 use std::{
+    collections::HashSet,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -19,7 +20,7 @@ use std::{
 
 use iroh::{
     endpoint::{Connection, ConnectionError, RecvStream, SendStream},
-    EndpointAddr,
+    EndpointAddr, EndpointId,
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use tokio::{
@@ -29,13 +30,20 @@ use tokio::{
 };
 use tokio_util::sync::{CancellationToken, DropGuard};
 
-use crate::{names::Placer, Event, FailReason, FileInfo, Inner, SendItem, Target, ALPN};
+use crate::{
+    names::{numbered, sanitize_relative, Placer},
+    Event, FailReason, FileInfo, Inner, SendItem, Target, ALPN,
+};
 
 const VERSION: u32 = 1;
 const CHUNK: usize = 1024 * 1024;
 const MAX_HELLO: usize = 32 * 1024 * 1024;
 const MAX_FILES: usize = 200_000;
 const PREVIEW_FILES: usize = 50;
+/// まだ答えていない申し込みは、1台からはここまで。画面を申し込みで埋められないようにする。
+const MAX_PENDING_PER_PEER: usize = 5;
+/// すべての相手を合わせた上限。相手は名乗る ID をいくつでも作れるので、合計でも止める。
+const MAX_PENDING: usize = 20;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const HELLO_TIMEOUT: Duration = Duration::from_secs(20);
@@ -46,12 +54,16 @@ const PROGRESS_EVERY: Duration = Duration::from_millis(200);
 const CLOSE_DONE: u32 = 0;
 const CLOSE_CANCEL: u32 = 1;
 const CLOSE_ERROR: u32 = 2;
+const CLOSE_BUSY: u32 = 3;
 
 #[derive(Serialize, Deserialize)]
 struct SenderHello {
     v: u32,
     name: String,
     files: Vec<FileInfo>,
+    /// 中身の無いフォルダ。0.1.1 までは無い欄で、古い相手は読み飛ばす。
+    #[serde(default)]
+    dirs: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -92,6 +104,9 @@ fn net(conn: &Connection, e: impl std::fmt::Display) -> Fail {
             if close.error_code == CLOSE_ERROR.into() =>
         {
             Fail::with(FailReason::ConnectionLost, "相手側で保存に失敗しました")
+        }
+        Some(ConnectionError::ApplicationClosed(close)) if close.error_code == CLOSE_BUSY.into() => {
+            Fail::new(FailReason::Busy)
         }
         Some(ConnectionError::ApplicationClosed(_)) => Fail::new(FailReason::PeerCancelled),
         _ => Fail::with(FailReason::ConnectionLost, e),
@@ -185,15 +200,22 @@ enum Source {
     Open(std::fs::File),
 }
 
-fn collect(items: Vec<SendItem>) -> std::io::Result<Vec<Entry>> {
-    fn walk(dir: &Path, rel: &str, out: &mut Vec<Entry>) -> std::io::Result<()> {
+/// 送るファイルと、中身の無いフォルダを集める。
+fn collect(items: Vec<SendItem>) -> std::io::Result<(Vec<Entry>, Vec<String>)> {
+    fn walk(
+        dir: &Path,
+        rel: &str,
+        out: &mut Vec<Entry>,
+        empty: &mut Vec<String>,
+    ) -> std::io::Result<()> {
+        let before = (out.len(), empty.len());
         let mut children: Vec<_> = std::fs::read_dir(dir)?.collect::<Result<_, _>>()?;
         children.sort_by_key(|e| e.file_name());
         for child in children {
             let kind = child.file_type()?;
             let name = format!("{rel}/{}", child.file_name().to_string_lossy());
             if kind.is_dir() {
-                walk(&child.path(), &name, out)?;
+                walk(&child.path(), &name, out, empty)?;
             } else if kind.is_file() {
                 out.push(Entry {
                     source: Source::Path(child.path()),
@@ -203,10 +225,15 @@ fn collect(items: Vec<SendItem>) -> std::io::Result<Vec<Entry>> {
             }
             // シンボリックリンクは辿らない（フォルダの外を送ってしまわないため）
         }
+        if before == (out.len(), empty.len()) {
+            empty.push(rel.to_string());
+        }
         Ok(())
     }
 
     let mut out = Vec::new();
+    let mut empty = Vec::new();
+    let mut folders = HashSet::new();
     for item in items {
         let path = match item {
             SendItem::Path(path) => path,
@@ -225,7 +252,13 @@ fn collect(items: Vec<SendItem>) -> std::io::Result<Vec<Entry>> {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "folder".to_string());
         if meta.is_dir() {
-            walk(&path, &base, &mut out)?;
+            // 別々の場所にある同じ名前のフォルダは、番号で分ける。
+            // 同じ名前のまま送ると、相手の所で1つに混ざる。
+            let name = (1..)
+                .map(|n| numbered(&base, n))
+                .find(|name| folders.insert(sanitize_relative(name)))
+                .unwrap_or(base);
+            walk(&path, &name, &mut out, &mut empty)?;
         } else if meta.is_file() {
             out.push(Entry {
                 source: Source::Path(path),
@@ -234,7 +267,7 @@ fn collect(items: Vec<SendItem>) -> std::io::Result<Vec<Entry>> {
             });
         }
     }
-    Ok(out)
+    Ok((out, empty))
 }
 
 pub(crate) async fn run_send(
@@ -261,6 +294,7 @@ pub(crate) async fn run_send(
             id,
             reason: f.reason,
             detail: f.detail,
+            kept: 0,
         }),
     }
 }
@@ -272,14 +306,14 @@ async fn send_inner(
     items: Vec<SendItem>,
     slot: &Mutex<Option<Connection>>,
 ) -> Res<()> {
-    let entries = tokio::task::spawn_blocking(move || collect(items))
+    let (entries, dirs) = tokio::task::spawn_blocking(move || collect(items))
         .await
         .map_err(Fail::io)?
         .map_err(Fail::io)?;
     if entries.is_empty() {
         return Err(Fail::new(FailReason::NothingToSend));
     }
-    if entries.len() > MAX_FILES {
+    if entries.len() > MAX_FILES || dirs.len() > MAX_FILES {
         return Err(Fail::with(
             FailReason::NothingToSend,
             "一度に送れるのは20万ファイルまでです",
@@ -326,6 +360,7 @@ async fn send_inner(
                 size: e.size,
             })
             .collect(),
+        dirs,
     };
     write_frame(&conn, &mut send, &hello).await?;
 
@@ -404,6 +439,49 @@ async fn send_inner(
 
 // ───────────────────────── 受信 ─────────────────────────
 
+/// まだ答えていない申し込みの1件分。捨てると、次の申し込みを受けられるようになる。
+struct Slot {
+    inner: Arc<Inner>,
+    peer: EndpointId,
+}
+
+impl Slot {
+    /// 上限に達していたら `None`。
+    fn take(inner: &Arc<Inner>, peer: EndpointId) -> Option<Slot> {
+        let mut pending = inner.pending.lock().unwrap();
+        let mine = pending.get(&peer).copied().unwrap_or(0);
+        if mine >= MAX_PENDING_PER_PEER || pending.values().sum::<usize>() >= MAX_PENDING {
+            return None;
+        }
+        pending.insert(peer, mine + 1);
+        Some(Slot {
+            inner: inner.clone(),
+            peer,
+        })
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        let mut pending = self.inner.pending.lock().unwrap();
+        if let Some(n) = pending.get_mut(&self.peer) {
+            *n -= 1;
+            if *n == 0 {
+                pending.remove(&self.peer);
+            }
+        }
+    }
+}
+
+/// 途中で止まった時の後始末に使う、受け取りの進み具合。
+#[derive(Default)]
+struct Partial {
+    /// 書きかけのファイル
+    part: Option<PathBuf>,
+    /// 保存し終えたファイルの数
+    kept: usize,
+}
+
 pub(crate) async fn accept_loop(inner: Arc<Inner>) {
     loop {
         let incoming = tokio::select! {
@@ -420,11 +498,16 @@ pub(crate) async fn accept_loop(inner: Arc<Inner>) {
 }
 
 async fn handle_incoming(inner: Arc<Inner>, conn: Connection) {
+    // 一覧を読む前に数える。読むだけでも、1件で最大 32MB のメモリを使うため。
+    let Some(slot) = Slot::take(&inner, conn.remote_id()) else {
+        conn.close(CLOSE_BUSY.into(), b"busy");
+        return;
+    };
     // 申し込みの中身が読めるまでは、画面には何も出さない。
     let opened = async {
         let (mut send, mut recv) = conn.accept_bi().await.map_err(|e| net(&conn, e))?;
         let hello: SenderHello = read_frame(&conn, &mut recv).await?;
-        if hello.v != VERSION || hello.files.is_empty() || hello.files.len() > MAX_FILES {
+        if hello.v != VERSION || hello.files.is_empty() || hello.files.len() > MAX_FILES || hello.dirs.len() > MAX_FILES {
             return Err(Fail::new(FailReason::Protocol));
         }
         let mine = ReceiverHello {
@@ -454,17 +537,27 @@ async fn handle_incoming(inner: Arc<Inner>, conn: Connection) {
         peer_id: conn.remote_id().to_string(),
         file_count: hello.files.len(),
         total,
-        files: hello.files.iter().take(PREVIEW_FILES).cloned().collect(),
+        // 画面には、実際に保存する時と同じ、無害にした名前を出す
+        files: hello
+            .files
+            .iter()
+            .take(PREVIEW_FILES)
+            .map(|f| FileInfo {
+                name: sanitize_relative(&f.name).join("/"),
+                size: f.size,
+            })
+            .collect(),
     });
 
-    let part: Mutex<Option<PathBuf>> = Mutex::new(None);
+    let partial = Mutex::new(Partial::default());
     let result = tokio::select! {
-        r = recv_inner(&inner, id, &conn, send, recv, hello.files, total, decision_rx, &part) => r,
+        r = recv_inner(&inner, id, &conn, send, recv, hello, total, decision_rx, slot, &partial) => r,
         _ = cancel.cancelled() => Err(Fail::new(FailReason::Cancelled)),
     };
     // 書きかけのファイルは残さない
+    let Partial { part, kept } = std::mem::take(&mut *partial.lock().unwrap());
     if result.is_err() {
-        if let Some(p) = part.lock().unwrap().take() {
+        if let Some(p) = part {
             let _ = std::fs::remove_file(p);
         }
     }
@@ -483,6 +576,7 @@ async fn handle_incoming(inner: Arc<Inner>, conn: Connection) {
             id,
             reason: f.reason,
             detail: f.detail,
+            kept,
         }),
     }
 }
@@ -494,16 +588,18 @@ async fn recv_inner(
     conn: &Connection,
     mut send: SendStream,
     mut recv: RecvStream,
-    files: Vec<FileInfo>,
+    hello: SenderHello,
     total: u64,
     decision: oneshot::Receiver<bool>,
-    part: &Mutex<Option<PathBuf>>,
+    slot: Slot,
+    partial: &Mutex<Partial>,
 ) -> Res<(PathBuf, Vec<PathBuf>)> {
     let accept = tokio::select! {
         d = decision => d.unwrap_or(false),
         e = conn.closed() => return Err(net(conn, e)),
         _ = tokio::time::sleep(DECISION_TIMEOUT) => return Err(Fail::new(FailReason::Timeout)),
     };
+    drop(slot);
     if !accept {
         let _ = send.write_all(&[0]).await;
         let _ = send.finish();
@@ -524,9 +620,13 @@ async fn recv_inner(
     let progress = spawn_progress(inner.clone(), id, done.clone(), total, conn.clone());
 
     let mut buf = vec![0u8; CHUNK];
-    for info in &files {
+    for dir in &hello.dirs {
+        placer.empty_folder(dir).map_err(Fail::io)?;
+        tokio::task::yield_now().await;
+    }
+    for info in &hello.files {
         let (file, claim) = placer.claim(&info.name).map_err(Fail::io)?;
-        *part.lock().unwrap() = Some(claim.tmp.clone());
+        partial.lock().unwrap().part = Some(claim.tmp.clone());
         let file = tokio::fs::File::from_std(file);
         let mut out = BufWriter::with_capacity(CHUNK, file);
         let mut hasher = blake3::Hasher::new();
@@ -554,7 +654,11 @@ async fn recv_inner(
             return Err(Fail::with(FailReason::Corrupted, &info.name));
         }
         placer.finish(claim).map_err(Fail::io)?;
-        *part.lock().unwrap() = None;
+        {
+            let mut partial = partial.lock().unwrap();
+            partial.part = None;
+            partial.kept += 1;
+        }
     }
 
     drop(progress);
@@ -570,4 +674,18 @@ async fn recv_inner(
     // 合図が相手に届くまで少し待つ（相手が接続を閉じたら届いた証拠）
     let _ = timeout(Duration::from_secs(5), conn.closed()).await;
     Ok(placer.into_result())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 0.1.1 までの相手は、空のフォルダの欄を送ってこない。
+    #[test]
+    fn hello_from_older_version_is_accepted() {
+        let old = r#"{"v":1,"name":"A","files":[{"name":"a.txt","size":1}]}"#;
+        let hello: SenderHello = serde_json::from_str(old).unwrap();
+        assert!(hello.dirs.is_empty());
+        assert_eq!(hello.files.len(), 1);
+    }
 }
