@@ -9,7 +9,6 @@
 //! 5. 受ける側 → 送る側: すべて保存できたという合図（1バイト）
 
 use std::{
-    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -30,10 +29,7 @@ use tokio::{
 };
 use tokio_util::sync::{CancellationToken, DropGuard};
 
-use crate::{
-    names::{part_path, sanitize_relative, unique_name},
-    Event, FailReason, FileInfo, Inner, SendItem, Target, ALPN,
-};
+use crate::{names::Placer, Event, FailReason, FileInfo, Inner, SendItem, Target, ALPN};
 
 const VERSION: u32 = 1;
 const CHUNK: usize = 1024 * 1024;
@@ -491,45 +487,6 @@ async fn handle_incoming(inner: Arc<Inner>, conn: Connection) {
     }
 }
 
-/// 保存先を決める。既にある名前は上書きせず、番号を付けて避ける。
-fn plan_destinations(dir: &Path, files: &[FileInfo]) -> (Vec<PathBuf>, PathBuf, Vec<PathBuf>) {
-    let mut tops: HashMap<String, String> = HashMap::new();
-    let mut used: HashSet<PathBuf> = HashSet::new();
-    let mut out = Vec::with_capacity(files.len());
-    for file in files {
-        let mut parts = sanitize_relative(&file.name);
-        let top = parts[0].clone();
-        let mapped = match tops.get(&top) {
-            Some(m) => m.clone(),
-            None => {
-                let taken: HashSet<&String> = tops.values().collect();
-                let m = unique_name(dir, &top, &|n| taken.contains(&n.to_string()));
-                tops.insert(top, m.clone());
-                m
-            }
-        };
-        parts[0] = mapped;
-        let mut path = dir.to_path_buf();
-        path.extend(&parts);
-        if used.contains(&path) {
-            let parent = path.parent().unwrap_or(dir).to_path_buf();
-            let name = parts.last().cloned().unwrap_or_default();
-            let fresh = unique_name(&parent, &name, &|n| used.contains(&parent.join(n)));
-            path = parent.join(fresh);
-        }
-        used.insert(path.clone());
-        out.push(path);
-    }
-    let shown = if tops.len() == 1 {
-        dir.join(tops.values().next().unwrap())
-    } else {
-        dir.to_path_buf()
-    };
-    let mut items: Vec<PathBuf> = tops.values().map(|t| dir.join(t)).collect();
-    items.sort();
-    (out, shown, items)
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn recv_inner(
     inner: &Arc<Inner>,
@@ -558,13 +515,7 @@ async fn recv_inner(
     tokio::fs::create_dir_all(&dir)
         .await
         .map_err(|e| Fail::io(format!("{}: {e}", dir.display())))?;
-    let (dests, shown, items) = {
-        let dir = dir.clone();
-        let files = files.clone();
-        tokio::task::spawn_blocking(move || plan_destinations(&dir, &files))
-            .await
-            .map_err(Fail::io)?
-    };
+    let mut placer = Placer::new(dir);
 
     send.write_all(&[1]).await.map_err(|e| net(conn, e))?;
     inner.emit(Event::Started { id });
@@ -573,15 +524,10 @@ async fn recv_inner(
     let progress = spawn_progress(inner.clone(), id, done.clone(), total, conn.clone());
 
     let mut buf = vec![0u8; CHUNK];
-    for (info, dest) in files.iter().zip(&dests) {
-        if let Some(parent) = dest.parent() {
-            tokio::fs::create_dir_all(parent).await.map_err(Fail::io)?;
-        }
-        let tmp = part_path(dest);
-        *part.lock().unwrap() = Some(tmp.clone());
-        let file = tokio::fs::File::create(&tmp)
-            .await
-            .map_err(|e| Fail::io(format!("{}: {e}", tmp.display())))?;
+    for info in &files {
+        let (file, claim) = placer.claim(&info.name).map_err(Fail::io)?;
+        *part.lock().unwrap() = Some(claim.tmp.clone());
+        let file = tokio::fs::File::from_std(file);
         let mut out = BufWriter::with_capacity(CHUNK, file);
         let mut hasher = blake3::Hasher::new();
         let mut left = info.size;
@@ -607,7 +553,7 @@ async fn recv_inner(
         if hasher.finalize().as_bytes() != &expected {
             return Err(Fail::with(FailReason::Corrupted, &info.name));
         }
-        tokio::fs::rename(&tmp, dest).await.map_err(Fail::io)?;
+        placer.finish(claim).map_err(Fail::io)?;
         *part.lock().unwrap() = None;
     }
 
@@ -623,5 +569,5 @@ async fn recv_inner(
     let _ = send.finish();
     // 合図が相手に届くまで少し待つ（相手が接続を閉じたら届いた証拠）
     let _ = timeout(Duration::from_secs(5), conn.closed()).await;
-    Ok((shown, items))
+    Ok(placer.into_result())
 }

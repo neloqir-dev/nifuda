@@ -254,3 +254,133 @@ async fn send_by_code_over_relay() {
     a.engine.shutdown().await;
     b.engine.shutdown().await;
 }
+
+/// 受け取りの申し込みに「受け取る」と答え、その番号を返す。
+async fn accept_next(node: &mut Node) -> u64 {
+    let id = until(node, |e| match e {
+        Event::Incoming { id, .. } => Some(*id),
+        _ => None,
+    })
+    .await;
+    node.engine.respond(id, true);
+    id
+}
+
+/// 転送が終わるのを待ち、保存先の直下にできたものの数を返す。
+async fn finished(node: &mut Node, want: u64) -> usize {
+    until(node, |e| match e {
+        Event::Done { id, items, .. } if *id == want => Some(items.len()),
+        Event::Failed { reason, detail, .. } => panic!("転送に失敗: {reason:?} {detail:?}"),
+        _ => None,
+    })
+    .await
+}
+
+fn write(path: std::path::PathBuf, body: &str) -> std::path::PathBuf {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, body).unwrap();
+    path
+}
+
+/// 保存先の中の、指定したファイルの中身を並べ替えて返す。
+fn contents(dir: &Path, names: [&str; 2]) -> Vec<String> {
+    let mut all: Vec<_> = names
+        .iter()
+        .map(|n| std::fs::read_to_string(dir.join(n)).unwrap_or_else(|e| panic!("{n}: {e}")))
+        .collect();
+    all.sort();
+    all
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nearby_two_senders_with_the_same_names_are_both_kept() {
+    let mut a = node("A").await;
+    let mut c = node("C").await;
+    let mut b = node("B").await;
+    let src = tempfile::tempdir().unwrap();
+    // 先頭に大きいファイルを置き、2件の受け取りが必ず重なるようにする
+    let mut lists = Vec::new();
+    for who in ["a", "c"] {
+        let dir = src.path().join(who);
+        let report = write(dir.join("report.txt"), who);
+        write(dir.join("写真/x.txt"), who);
+        let big = dir.join(format!("0-{who}.bin"));
+        std::fs::File::create(&big).unwrap().set_len(128 * 1024 * 1024).unwrap();
+        lists.push(vec![big, report, dir.join("写真")]);
+    }
+    let from_c = lists.pop().unwrap();
+    let from_a = lists.pop().unwrap();
+
+    let peer = find_peer(&mut a, &b).await;
+    find_peer(&mut c, &b).await;
+    let sent_a = a.engine.send(Target::Nearby(peer.clone()), from_a);
+    let sent_c = c.engine.send(Target::Nearby(peer), from_c);
+    let mut ids = Vec::new();
+    for _ in 0..2 {
+        ids.push(
+            until(&mut b, |e| match e {
+                Event::Incoming { id, .. } => Some(*id),
+                _ => None,
+            })
+            .await,
+        );
+    }
+    for id in ids {
+        b.engine.respond(id, true);
+    }
+    finished(&mut a, sent_a).await;
+    finished(&mut c, sent_c).await;
+
+    assert_eq!(contents(&b.downloads, ["report.txt", "report (2).txt"]), ["a", "c"]);
+    assert_eq!(contents(&b.downloads, ["写真/x.txt", "写真 (2)/x.txt"]), ["a", "c"]);
+
+    a.engine.shutdown().await;
+    c.engine.shutdown().await;
+    b.engine.shutdown().await;
+}
+
+/// 一覧から漏れたものは、Android で「ダウンロード」へ移されず見えなくなる。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nearby_same_name_files_are_all_listed() {
+    let mut a = node("A").await;
+    let mut b = node("B").await;
+    let src = tempfile::tempdir().unwrap();
+    let one = write(src.path().join("1/IMG_0001.jpg"), "one");
+    let two = write(src.path().join("2/IMG_0001.jpg"), "two");
+    let peer = find_peer(&mut a, &b).await;
+
+    a.engine.send(Target::Nearby(peer), vec![one, two]);
+    let id = accept_next(&mut b).await;
+    assert_eq!(finished(&mut b, id).await, 2);
+    assert_eq!(
+        contents(&b.downloads, ["IMG_0001.jpg", "IMG_0001 (2).jpg"]),
+        ["one", "two"]
+    );
+
+    a.engine.shutdown().await;
+    b.engine.shutdown().await;
+}
+
+/// 大文字と小文字を区別しない保存先（macOS・Windows）でも、片方が消えないこと。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nearby_names_differing_only_in_case_are_both_kept() {
+    let mut a = node("A").await;
+    let mut b = node("B").await;
+    let src = tempfile::tempdir().unwrap();
+    let one = write(src.path().join("1/Memo.txt"), "one");
+    let two = write(src.path().join("2/memo.txt"), "two");
+    let peer = find_peer(&mut a, &b).await;
+
+    a.engine.send(Target::Nearby(peer), vec![one, two]);
+    let id = accept_next(&mut b).await;
+    assert_eq!(finished(&mut b, id).await, 2);
+    let mut saved: Vec<_> = std::fs::read_dir(&b.downloads)
+        .unwrap()
+        .map(|e| std::fs::read_to_string(e.unwrap().path()).unwrap())
+        .collect();
+    saved.sort();
+    assert_eq!(saved, ["one", "two"]);
+
+    a.engine.shutdown().await;
+    b.engine.shutdown().await;
+}
